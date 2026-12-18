@@ -1,0 +1,404 @@
+diff --git a/csrc/CMakeLists.txt b/csrc/CMakeLists.txt
+index c9cfb80..f02c568 100644
+--- a/csrc/CMakeLists.txt
++++ b/csrc/CMakeLists.txt
+@@ -15,9 +15,8 @@ set(CMAKE_CUDA_STANDARD 17)
+ set(CMAKE_CUDA_SEPARABLE_COMPILATION OFF)
+ set(CMAKE_CUDA_RESOLVE_DEVICE_SYMBOLS OFF)
+ set(CMAKE_POSITION_INDEPENDENT_CODE ON)
+-# Jetson AGX Orin (Ampere 8.7)
+-set(TORCH_CUDA_ARCH_LIST "8.7")
+-set(CMAKE_CUDA_ARCHITECTURES 87)
++set(TORCH_CUDA_ARCH_LIST "11.0")
++set(CMAKE_CUDA_ARCHITECTURES 110)
+ set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -O3 -fPIC")
+ set(CMAKE_CUDA_FLAGS "${CMAKE_CUDA_FLAGS} -O3 --default-stream per-thread")
+ # This determines the behavior in GDB debugging
+@@ -26,15 +25,15 @@ set(CMAKE_BUILD_TYPE Release)
+ # Python & Pybind11 & Torch
+ set(CMAKE_FIND_QUIETLY ON)
+ set(Python_EXECUTABLE "CONDA_PREFIX/zipmoe/bin/python")
+-find_package(Python 3.10 EXACT REQUIRED COMPONENTS Interpreter Development)
++find_package(Python 3.12 EXACT REQUIRED COMPONENTS Interpreter Development)
+ # Set Pybind11 directory
+-set(pybind11_DIR "CONDA_PREFIX/zipmoe/lib/python3.10/site-packages/pybind11/share/cmake/pybind11")
++set(pybind11_DIR "CONDA_PREFIX/zipmoe/lib/python3.12/site-packages/pybind11/share/cmake/pybind11")
+ find_package(pybind11 REQUIRED)
+ # Set Torch directory
+-set(Torch_DIR "CONDA_PREFIX/zipmoe/lib/python3.10/site-packages/torch/share/cmake/Torch")
++set(Torch_DIR "CONDA_PREFIX/zipmoe/lib/python3.12/site-packages/torch/share/cmake/Torch")
+ find_package(Torch REQUIRED)
+ find_library(ZSTD_LIBRARY zstd REQUIRED)
+-find_library(LZ4_LIBRARY lz4 REQUIRED)
++find_library(LZ4_LIBRARY lz4 PATHS LZ4-PREFIX/lib NO_DEFAULT_PATH REQUIRED)
+ file(GLOB BASE_SRCS base/*.cpp base/*.hpp)
+ file(GLOB BIND_SRCS binding/*.cpp binding/*.hpp)
+ file(GLOB COMMON_SRCS common/*.cpp common/*.hpp)
+@@ -57,8 +56,8 @@ target_include_directories(cuda_kernels PRIVATE
+     ${TORCH_INCLUDE_DIRS}
+     ${Python_INCLUDE_DIRS}
+     ${CMAKE_CURRENT_SOURCE_DIR}
+-    "CONDA_PREFIX/zipmoe/include"
+-    "CONDA_PREFIX/zipmoe/include/python3.10"
++    "LZ4-PREFIX/include"
++    "/usr/include/python3.12"
+ )
+ # Build Python Module
+ pybind11_add_module(
+@@ -79,15 +78,15 @@ target_include_directories(ZipMoE PRIVATE
+     ${TORCH_INCLUDE_DIRS}
+     ${Python_INCLUDE_DIRS}
+     ${CMAKE_CURRENT_SOURCE_DIR}
+-    "CONDA_PREFIX/zipmoe/include"
+-    "CONDA_PREFIX/zipmoe/include/python3.10"
++    "LZ4-PREFIX/include"
++    "/usr/include/python3.12"
+ )
+ set_target_properties(ZipMoE PROPERTIES
+-    INSTALL_RPATH "$ORIGIN:CONDA_PREFIX/zipmoe/lib"
++    INSTALL_RPATH "$ORIGIN:LZ4-PREFIX/lib:CONDA_PREFIX/zipmoe/lib/python3.12/site-packages/torch/lib"
+ )
+ target_link_libraries(ZipMoE PRIVATE
+     ${TORCH_LIBRARIES}
+-    "CONDA_PREFIX/zipmoe/lib/python3.10/site-packages/torch/lib/libtorch_python.so"
++    "CONDA_PREFIX/zipmoe/lib/python3.12/site-packages/torch/lib/libtorch_python.so"
+     ${ZSTD_LIBRARY}
+     ${LZ4_LIBRARY}
+ )
+diff --git a/csrc/kernels/tensor_recover.cu b/csrc/kernels/tensor_recover.cu
+index a384e58..15f522d 100644
+--- a/csrc/kernels/tensor_recover.cu
++++ b/csrc/kernels/tensor_recover.cu
+@@ -6,6 +6,7 @@
+ 
+ 
+ 
++#include <cstdint>
+ #include "tensor_recover.hpp"
+ 
+ 
+diff --git a/customized/__init__.py b/customized/__init__.py
+index 1c11cea..d60bf5b 100644
+--- a/customized/__init__.py
++++ b/customized/__init__.py
+@@ -1,3 +1,5 @@
+ from .deepseek import DeepseekMoEBlock
+ from .switch_transformers import SyncSwitchTransformersSparseMLP
+-from .qwen import Qwen2MoEBlock
+\ No newline at end of file
++from .qwen import Qwen2MoEBlock
++from .qwen3 import Qwen3MoEBlock
++from .mixtral import MixtralZipBlock
+diff --git b/customized/mixtral.py b/customized/mixtral.py
+new file mode 100644
+index 0000000..5d8ae87
+--- /dev/null
++++ b/customized/mixtral.py
+@@ -0,0 +1,76 @@
++import torch
++import torch.nn as nn
++import torch.nn.functional as F
++from transformers.models.mixtral.modeling_mixtral import MixtralBlockSparseTop2MLP
++class MixtralZipBlock(nn.Module):
++    def __init__(self, config):
++        super().__init__()
++        self.config = config
++        self.num_experts = config.num_local_experts
++        self.top_k = config.num_experts_per_tok
++        self.norm_topk_prob = True
++        self.gate = nn.Linear(
++            config.hidden_size, self.num_experts, bias=False
++        )
++        self.experts = nn.ModuleList(
++            [
++                MixtralBlockSparseTop2MLP(config)
++                for _ in range(self.num_experts)
++            ]
++        )
++    def __prepare_expert_route(self, hidden_states):
++        router_logits = self.gate(hidden_states)
++
++        routing_weights = F.softmax(router_logits, dim=1, dtype=torch.float)
++        routing_weights, selected_experts = torch.topk(
++            routing_weights, self.top_k, dim=-1
++        )
++        if self.norm_topk_prob:
++            routing_weights /= routing_weights.sum(dim=-1, keepdim=True)
++        routing_weights = routing_weights.to(hidden_states.dtype)
++        return selected_experts, routing_weights, router_logits
++
++    def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
++        identity = hidden_states
++        batch_size, sequence_length, hidden_dim = hidden_states.shape
++        hidden_states = hidden_states.view(-1, hidden_dim)
++        topk_idx, topk_weight, logits = (
++            self.__prepare_expert_route(hidden_states)
++        )
++        router_mask = F.one_hot(
++            topk_idx, num_classes=self.num_experts
++        )
++        routing_weights_mask = (topk_weight[:, :, None] * router_mask).permute(
++            0, 2, 1
++        )
++        routing_weights_mask = torch.sum(routing_weights_mask, dim=-1)
++        router_mask = router_mask.permute(0, 2, 1)
++        for i in range(self.top_k):
++            router_mask[:, :, 0] = torch.logical_or(
++                router_mask[:, :, 0], router_mask[:, :, i]
++            )
++        router_mask = router_mask[:, :, 0]
++
++        final_hidden_states = torch.zeros(
++            (batch_size * sequence_length, hidden_dim),
++            dtype=hidden_states.dtype,
++            device=hidden_states.device,
++        )
++        results = self.expert_executor.dispatch_local(
++            hidden_states,
++            router_mask,
++            self.layer_id
++        )
++
++        for output, _, idx, _ in results:
++            token_indices = router_mask[:, idx].bool()
++            final_hidden_states[token_indices, :] += (
++                output.to(routing_weights_mask.device)
++                * routing_weights_mask[token_indices, idx][:, None]
++            )
++
++        final_hidden_states = final_hidden_states.view(
++            batch_size, sequence_length, hidden_dim
++        )
++
++        return final_hidden_states, logits
+diff --git b/customized/qwen3.py b/customized/qwen3.py
+new file mode 100644
+index 0000000..0a03c87
+--- /dev/null
++++ b/customized/qwen3.py
+@@ -0,0 +1,78 @@
++import torch
++import torch.nn as nn
++import torch.nn.functional as F
++from transformers.models.qwen3_moe.modeling_qwen3_moe import Qwen3MoeMLP
++class Qwen3MoEBlock(nn.Module):
++    def __init__(self, config):
++        super().__init__()
++        self.config = config
++        self.num_experts = config.num_experts
++        self.top_k = config.num_experts_per_tok
++        self.norm_topk_prob = config.norm_topk_prob
++        self.gate = nn.Linear(
++            config.hidden_size, config.num_experts, bias=False
++        )
++        self.experts = nn.ModuleList(
++            [
++                Qwen3MoeMLP(
++                    config, intermediate_size=config.moe_intermediate_size
++                )
++                for _ in range(self.num_experts)
++            ]
++        )
++    def __prepare_expert_route(self, hidden_states):
++        router_logits = self.gate(hidden_states)
++
++        routing_weights = F.softmax(router_logits, dim=1, dtype=torch.float)
++        routing_weights, selected_experts = torch.topk(
++            routing_weights, self.top_k, dim=-1
++        )
++        if self.norm_topk_prob:
++            routing_weights /= routing_weights.sum(dim=-1, keepdim=True)
++        routing_weights = routing_weights.to(hidden_states.dtype)
++        return selected_experts, routing_weights, router_logits
++
++    def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
++        identity = hidden_states
++        batch_size, sequence_length, hidden_dim = hidden_states.shape
++        hidden_states = hidden_states.view(-1, hidden_dim)
++        topk_idx, topk_weight, logits = (
++            self.__prepare_expert_route(hidden_states)
++        )
++        router_mask = F.one_hot(
++            topk_idx, num_classes=self.num_experts
++        )
++        routing_weights_mask = (topk_weight[:, :, None] * router_mask).permute(
++            0, 2, 1
++        )
++        routing_weights_mask = torch.sum(routing_weights_mask, dim=-1)
++        router_mask = router_mask.permute(0, 2, 1)
++        for i in range(self.top_k):
++            router_mask[:, :, 0] = torch.logical_or(
++                router_mask[:, :, 0], router_mask[:, :, i]
++            )
++        router_mask = router_mask[:, :, 0]
++
++        final_hidden_states = torch.zeros(
++            (batch_size * sequence_length, hidden_dim),
++            dtype=hidden_states.dtype,
++            device=hidden_states.device,
++        )
++        results = self.expert_executor.dispatch_local(
++            hidden_states,
++            router_mask,
++            self.layer_id
++        )
++
++        for output, _, idx, _ in results:
++            token_indices = router_mask[:, idx].bool()
++            final_hidden_states[token_indices, :] += (
++                output.to(routing_weights_mask.device)
++                * routing_weights_mask[token_indices, idx][:, None]
++            )
++
++        final_hidden_states = final_hidden_states.view(
++            batch_size, sequence_length, hidden_dim
++        )
++
++        return final_hidden_states
+diff --git a/runtime/model_offload.py b/runtime/model_offload.py
+index ba969a4..5b7c201 100644
+--- a/runtime/model_offload.py
++++ b/runtime/model_offload.py
+@@ -40,7 +40,9 @@ from experts import (
+ from customized import (
+     DeepseekMoEBlock,
+     SyncSwitchTransformersSparseMLP,
+-    Qwen2MoEBlock
++    Qwen2MoEBlock,
++    Qwen3MoEBlock,
++    MixtralZipBlock
+ )
+ import models
+ from runtime.hooks import *
+@@ -244,7 +246,11 @@ class ZipMoEEngine(object):
+         transformers.models.switch_transformers.modeling_switch_transformers._old_sparse_mlp = transformers.models.switch_transformers.modeling_switch_transformers.SwitchTransformersSparseMLP
+         transformers.models.switch_transformers.modeling_switch_transformers.SwitchTransformersSparseMLP = SyncSwitchTransformersSparseMLP
+         transformers.models.qwen2_moe.modeling_qwen2_moe._old_sparse_mlp = transformers.models.qwen2_moe.modeling_qwen2_moe.Qwen2MoeSparseMoeBlock
+-        transformers.models.qwen2_moe.modeling_qwen2_moe.Qwen2MoeSparseMoeBlock = Qwen2MoEBlock        
++        transformers.models.qwen2_moe.modeling_qwen2_moe.Qwen2MoeSparseMoeBlock = Qwen2MoEBlock
++        transformers.models.qwen3_moe.modeling_qwen3_moe._old_sparse_mlp = transformers.models.qwen3_moe.modeling_qwen3_moe.Qwen3MoeSparseMoeBlock
++        transformers.models.qwen3_moe.modeling_qwen3_moe.Qwen3MoeSparseMoeBlock = Qwen3MoEBlock
++        transformers.models.mixtral.modeling_mixtral._old_sparse_mlp = transformers.models.mixtral.modeling_mixtral.MixtralSparseMoeBlock
++        transformers.models.mixtral.modeling_mixtral.MixtralSparseMoeBlock = MixtralZipBlock
+         def from_pretrained_decorator(
+             original_from_pretrained: Callable
+         ):
+@@ -419,6 +425,8 @@ class ZipMoEEngine(object):
+                         isinstance(module, DeepseekMoEBlock)
+                         or isinstance(module, SyncSwitchTransformersSparseMLP)
+                         or isinstance(module, Qwen2MoEBlock)
++                        or isinstance(module, Qwen3MoEBlock)
++                        or isinstance(module, MixtralZipBlock)
+                     ):
+                         module.zipmoe_engine = self.zipmoe_engine
+                         module.zipmoe_config = self.zipmoe_config
+@@ -454,6 +462,11 @@ class ZipMoEEngine(object):
+     def get_topology(self, model):
+         name_lst = []
+         ret_dict = {}
++        _role = {"gate_proj": 0, "w1": 0, "up_proj": 1, "w3": 1, "down_proj": 2, "w2": 2}
++        _rank = {}
++        for _n, _ in model.named_parameters(recurse=True):
++            if _n in self.name_id_map:
++                _rank[self.name_id_map[_n]] = _role.get(_n.split(".")[-2], 9)
+         for name, _ in model.named_parameters(recurse=True):
+             match = re.search(r"\d+", name)
+             if name not in self.name_id_map:
+@@ -541,7 +554,8 @@ class ZipMoEEngine(object):
+                     name_lst.append(stored_name)
+         for i in ret_dict.keys():
+             if isinstance(ret_dict[i], dict):
+-                ret_dict[i] = list(ret_dict[i].values())
++                ret_dict[i] = [sorted(v, key=lambda t: _rank.get(t, 9))
++                               for v in ret_dict[i].values()]
+ 
+         topology = list(ret_dict.items())
+         return topology        
+@@ -792,4 +806,6 @@ class ZipMoEEngine(object):
+         models.deepseek.modeling_deepseek.DeepseekV2MoE = models.deepseek.modeling_deepseek._old_sparse_mlp
+         transformers.models.switch_transformers.modeling_switch_transformers.SwitchTransformersTop1Router._cast_classifier = transformers.models.switch_transformers.modeling_switch_transformers.SwitchTransformersTop1Router._old_cast_classifier
+         transformers.models.switch_transformers.modeling_switch_transformers.SwitchTransformersSparseMLP = transformers.models.switch_transformers.modeling_switch_transformers._old_sparse_mlp
+-        transformers.models.qwen2_moe.modeling_qwen2_moe.Qwen2MoeSparseMoeBlock = transformers.models.qwen2_moe.modeling_qwen2_moe._old_sparse_mlp
+\ No newline at end of file
++        transformers.models.qwen2_moe.modeling_qwen2_moe.Qwen2MoeSparseMoeBlock = transformers.models.qwen2_moe.modeling_qwen2_moe._old_sparse_mlp
++        transformers.models.qwen3_moe.modeling_qwen3_moe.Qwen3MoeSparseMoeBlock = transformers.models.qwen3_moe.modeling_qwen3_moe._old_sparse_mlp
++        transformers.models.mixtral.modeling_mixtral.MixtralSparseMoeBlock = transformers.models.mixtral.modeling_mixtral._old_sparse_mlp
+\ No newline at end of file
+diff --git a/utils/constants.py b/utils/constants.py
+index 2c96733..e92d11e 100644
+--- a/utils/constants.py
++++ b/utils/constants.py
+@@ -16,16 +16,22 @@ from models.deepseek import (
+ 
+ from transformers import (
+     SwitchTransformersForConditionalGeneration,
+-    Qwen2MoeForCausalLM
++    Qwen2MoeForCausalLM,
++    Qwen3MoeForCausalLM,
++    MixtralForCausalLM
+ )
+ 
+ MODEL_MAPPING_NAMES = {
++    "mixtral": MixtralForCausalLM,
++    "qwen3": Qwen3MoeForCausalLM,
+     "deepseek": DeepseekV2ForCausalLM,
+     "switch": SwitchTransformersForConditionalGeneration,
+     "qwen": Qwen2MoeForCausalLM
+ }
+ 
+ MODEL_MAPPING_TYPES = {
++    "mixtral": 0,
++    "qwen3": 0,
+     "deepseek": 0,
+     "switch": 1,
+     "qwen": 0
+@@ -49,30 +55,40 @@ COMPRESSION_RATIO_PROFILE = {
+ }
+ 
+ List_expert_topk = {
++    "mixtral": 2,
++    "qwen3": 8,
+     "deepseek": 6,
+     "switch": 1,
+     "qwen": 4
+ }
+ 
+ List_num_elements_per_expert = {
++    "mixtral": 14336*4096,
++    "qwen3": 768*2048,
+     "deepseek": 1408*2048,
+     "switch": 1024*4096,
+     "qwen": 1408*2048
+ }
+ 
+ List_num_tensors_per_expert = {
++    "mixtral": 3,
++    "qwen3": 3,
+     "deepseek": 3,
+     "switch": 2,
+     "qwen": 3
+ }
+ 
+ List_num_expert_layers = {
++    "mixtral": 32,
++    "qwen3": 48,
+     "deepseek": 26,
+     "switch": 24,
+     "qwen": 24
+ }
+ 
+ List_num_experts = {
++    "mixtral": 8,
++    "qwen3": 128,
+     "deepseek": 64,
+     "switch": 128,
+     "qwen": 60
+@@ -80,6 +96,8 @@ List_num_experts = {
+ 
+ 
+ List_first_k_dense_replace = {
++    "mixtral": 0,
++    "qwen3": 0,
+     "deepseek": 1,
+     "switch": 0,
+     "qwen": 0

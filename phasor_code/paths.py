@@ -1,0 +1,18 @@
+import os
+
+CODE = os.path.dirname(os.path.abspath(__file__))
+REPO = os.path.dirname(CODE)
+ROOT = os.environ.get("PHASOR_ROOT", REPO)
+MODELS = os.environ.get("PHASOR_MODELS", os.path.join(ROOT, "models"))
+DATASETS = os.path.join(ROOT, "datasets")
+WORKLOADS = os.path.join(ROOT, "workloads")
+RESULTS = os.path.join(ROOT, "results")
+EXT = os.path.join(ROOT, "ext")
+ZIPMOE = os.path.join(EXT, "ZipMoE")
+FINEMOE = os.path.join(EXT, "FineMoE")
+LLAMACPP = os.path.join(EXT, "llama.cpp")
+PY_HF4 = os.environ.get("PHASOR_PY_HF4", os.path.join(EXT, "venv-hf4", "bin", "python"))
+PY_HF5 = os.environ.get("PHASOR_PY_HF5", os.path.join(EXT, "venv-hf5", "bin", "python"))
+CUDA = os.environ.get("CUDA_TARGET", "/usr/local/cuda-13.0/targets/sbsa-linux")
+NVME = os.environ.get("PHASOR_NVME", "/dev/nvme0")
+SETUP = os.path.join(REPO, "script_example", "00_setup")

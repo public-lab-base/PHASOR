@@ -1,0 +1,8 @@
+__pycache__/
+phasor_code/engine/build/
+bin/
+datasets/
+ext/
+models/
+results/
+workloads/
