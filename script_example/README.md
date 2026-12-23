@@ -12,6 +12,7 @@ PHASOR and the baselines with the parameters of the paper.
 | `01_serving_campaign/` | request latency, TTFT, TPOT, SSD reads, CPU use, and peak memory of every system under each memory limit, the ablation of PHASOR, batch sizes, responses up to 512 tokens, staging window sizes, SSD power states, and a stream that switches workloads |
 | `02_residency_replay/` | decoding reads from the SSD under cache policies and under each signal of Decode-Use Estimator, replayed on the routing traces |
 | `03_staging/` | bandwidth, footprint, and CPU cost of the data paths for expert reads, their bandwidth under cgroup memory limits, and the bandwidth of each staging window size |
+| `04_llamacpp/` | llama.cpp with the BF16 GGUF files of Qwen3-Next-80B-A3B, Qwen3-30B-A3B, and Mixtral-8x7B under the same memory limits |
 
 ## Environment
 
@@ -50,6 +51,7 @@ bash 00_setup/run.sh
 bash 01_serving_campaign/run.sh
 bash 02_residency_replay/run.sh
 bash 03_staging/run.sh
+bash 04_llamacpp/run.sh
 ```
 
 `01_serving_campaign/run.sh` runs `campaign.py` in five modes. `size` measures
@@ -64,7 +66,11 @@ and continues after an interruption, and a file `results/PAUSE` holds the
 campaign before its next run. `02_residency_replay/run.sh` replays the routing
 traces of `00_setup` over a sweep of cache sizes and at the caches of PHASOR at
 the 5%, 20%, and 40% limits of Qwen3-Next-80B-A3B, so it runs after
-`01_serving_campaign/run.sh`.
+`01_serving_campaign/run.sh`. `04_llamacpp/run.sh` downloads the BF16 GGUF files of
+Qwen3-Next-80B-A3B, converts Mixtral-8x7B to a BF16 GGUF file with llama.cpp,
+and serves every workload with `llama-server` at the limits of
+`01_serving_campaign`, computing every expert on the CPU from the
+memory-mapped file (`--cpu-moe`) with its page cache as the expert cache.
 
 | Experiment | Model | Content |
 |---|---|---|
@@ -89,6 +95,7 @@ the 5%, 20%, and 40% limits of Qwen3-Next-80B-A3B, so it runs after
 | MoE-APEX | `apex` | MoE-APEX reconstructed from its paper, with BF16 experts |
 | FineMoE | `finemoe` | released expert maps, prefetching, and eviction of FineMoE on the same expert cache |
 | ZipMoE | `zipmoe` | released code of ZipMoE, which decompresses LZ4-compressed experts on CPU threads |
+| llama.cpp | `04_llamacpp` | `llama-server` with the BF16 GGUF files |
 
 | variant | system in the scripts | what it is |
 |---|---|---|

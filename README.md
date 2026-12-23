@@ -41,7 +41,7 @@ PHASOR is implemented in PyTorch with a C++/CUDA extension and serves Qwen3-30B-
 - NVIDIA Jetson AGX Thor in the MAXN power mode, with 122.8 GiB of memory shared by the CPU and the GPU and no swap space
 - Linux 6.8.12-tegra with the open GPU kernel modules 595.78
 - CUDA 13.0, GCC, CMake, `liburing`, cuFile, `nvme-cli`, and Python 3.12
-- An NVMe SSD with about 800 GiB of free space for the models, their aligned copies, and the compressed experts of ZipMoE
+- An NVMe SSD with about 800 GiB of free space for the models, their aligned copies, and the compressed experts of ZipMoE, and about 240 GiB more for the GGUF files of `04_llamacpp`
 - Passwordless `sudo` for page cache drops, cgroup creation, and the power states of the NVMe SSD
 
 ### Set Up Environment
@@ -126,6 +126,7 @@ PHASOR/
 │   ├── 01_serving_campaign/
 │   ├── 02_residency_replay/
 │   ├── 03_staging/
+│   ├── 04_llamacpp/
 │   └── README.md
 ├── requirements.txt
 └── setup_env.sh
